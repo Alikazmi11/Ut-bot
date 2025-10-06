@@ -1,0 +1,238 @@
+//@version=5
+strategy('Volume Profile Strategy - Fixed Range', overlay=true, max_boxes_count=200, max_bars_back=501, default_qty_type=strategy.percent_of_equity, default_qty_value=10)
+
+// Input parameters
+bbars = input.int(title='Number of Bars', defval=150, minval=1, maxval=500)
+cnum = input.int(title='Row Size', defval=24, minval=5, maxval=100)
+percent = input.float(70., title='Value Area Volume %', minval=0, maxval=100)
+poc_color = input.color(defval=#ff0000, title='POC Color', inline='poc')
+poc_width = input.int(defval=2, title='Width', minval=1, maxval=5, inline='poc')
+vup_color = input(defval=color.new(color.blue, 30), title='Value Area Up')
+vdown_color = input(defval=color.new(color.orange, 30), title='Value Area Down')
+up_color = input(defval=color.new(color.blue, 75), title='UP Volume')
+down_color = input(defval=color.new(color.orange, 75), title='Down Volume')
+show_poc = input.bool(defval=true, title="Show POC Label")
+
+// Strategy parameters
+use_15m = input.bool(defval=true, title="Use 15m Timeframe", group="Strategy Settings")
+use_5m = input.bool(defval=true, title="Use 5m Timeframe", group="Strategy Settings")
+poc_strength = input.float(defval=0.6, title="POC Strength Threshold", minval=0.1, maxval=1.0, group="Strategy Settings")
+va_breakout = input.bool(defval=true, title="Trade Value Area Breakouts", group="Strategy Settings")
+poc_rejection = input.bool(defval=true, title="Trade POC Rejections", group="Strategy Settings")
+
+// Timeframe functions
+get_timeframe() =>
+    if use_15m and timeframe.in_seconds(timeframe.period) == 900
+        "15m"
+    else if use_5m and timeframe.in_seconds(timeframe.period) == 300
+        "5m"
+    else
+        "other"
+
+// Volume Profile calculation
+top = ta.highest(bbars)
+bot = ta.lowest(bbars)
+dist = (top - bot) / 500
+step = (top - bot) / cnum
+
+// Calculate/keep channel levels
+levels = array.new_float(cnum + 1)
+for x = 0 to cnum by 1
+    array.set(levels, x, bot + step * x)
+
+// Get the volume if there is intersection
+get_vol(y11, y12, y21, y22, height, vol) =>
+    nz(math.max(math.min(math.max(y11, y12), math.max(y21, y22)) - math.max(math.min(y11, y12), math.min(y21, y22)), 0) * vol / height)
+
+// Calculate Volume Profile data
+var float poc_level = na
+var float va_high = na
+var float va_low = na
+var float poc_strength_value = na
+var bool vp_calculated = false
+
+if barstate.islast
+    // Calculate/get volume for each channel and candle
+    volumes = array.new_float(cnum * 2, 0.)
+    for bars = 0 to bbars - 1 by 1
+        body_top = math.max(close[bars], open[bars])
+        body_bot = math.min(close[bars], open[bars])
+        itsgreen = close[bars] >= open[bars]
+
+        topwick = high[bars] - body_top
+        bottomwick = body_bot - low[bars]
+        body = body_top - body_bot
+
+        bodyvol = body * volume[bars] / (2 * topwick + 2 * bottomwick + body)
+        topwickvol = 2 * topwick * volume[bars] / (2 * topwick + 2 * bottomwick + body)
+        bottomwickvol = 2 * bottomwick * volume[bars] / (2 * topwick + 2 * bottomwick + body)
+        for x = 0 to cnum - 1 by 1
+            array.set(volumes, x, array.get(volumes, x) + (itsgreen ? get_vol(array.get(levels, x), array.get(levels, x + 1), body_bot, body_top, body, bodyvol) : 0) + get_vol(array.get(levels, x), array.get(levels, x + 1), body_top, high[bars], topwick, topwickvol) / 2 + get_vol(array.get(levels, x), array.get(levels, x + 1), body_bot, low[bars], bottomwick, bottomwickvol) / 2)
+            array.set(volumes, x + cnum, array.get(volumes, x + cnum) + (itsgreen ? 0 : get_vol(array.get(levels, x), array.get(levels, x + 1), body_bot, body_top, body, bodyvol)) + get_vol(array.get(levels, x), array.get(levels, x + 1), body_top, high[bars], topwick, topwickvol) / 2 + get_vol(array.get(levels, x), array.get(levels, x + 1), body_bot, low[bars], bottomwick, bottomwickvol) / 2)
+
+    totalvols = array.new_float(cnum, 0.)
+    for x = 0 to cnum - 1 by 1
+        array.set(totalvols, x, array.get(volumes, x) + array.get(volumes, x + cnum))
+
+    int poc = array.indexof(totalvols, array.max(totalvols))
+    poc_level := (array.get(levels, poc) + array.get(levels, poc + 1)) / 2
+    poc_strength_value := array.get(totalvols, poc) / array.sum(totalvols)
+
+    // Calculate value area
+    totalmax = array.sum(totalvols) * percent / 100.
+    va_total = array.get(totalvols, poc)
+    int up = poc
+    int down = poc
+    for x = 0 to cnum - 1 by 1
+        if va_total >= totalmax
+            break
+        uppervol = up < cnum - 1 ? array.get(totalvols, up + 1) : 0.
+        lowervol = down > 0 ? array.get(totalvols, down - 1) : 0.
+        if uppervol == 0 and lowervol == 0
+            break
+        if uppervol >= lowervol
+            va_total += uppervol
+            up += 1
+            up
+        else
+            va_total += lowervol
+            down -= 1
+            down
+
+    va_high := array.get(levels, up + 1)
+    va_low := array.get(levels, down)
+    vp_calculated := true
+
+    maxvol = array.max(totalvols)
+    for x = 0 to cnum * 2 - 1 by 1
+        array.set(volumes, x, array.get(volumes, x) * bbars / (3 * maxvol))
+
+    // Draw VP rows
+    var vol_bars = array.new_box(cnum * 2, na)
+    for x = 0 to cnum - 1 by 1
+        box.delete(array.get(vol_bars, x))
+        box.delete(array.get(vol_bars, x + cnum))
+        array.set(vol_bars, x, box.new(bar_index - bbars + 1, 
+                                       array.get(levels, x + 1) - dist, 
+                                       bar_index - bbars + 1 + math.round(array.get(volumes, x)), 
+                                       array.get(levels, x) + dist, 
+                                       border_width=0, 
+                                       bgcolor=x >= down and x <= up ? vup_color : up_color))
+        array.set(vol_bars, x + cnum, box.new(bar_index - bbars + 1 + math.round(array.get(volumes, x)), 
+                                              array.get(levels, x + 1) - dist, 
+                                              bar_index - bbars + 1 + math.round(array.get(volumes, x)) + math.round(array.get(volumes, x + cnum)), 
+                                              array.get(levels, x) + dist, 
+                                              border_width=0, 
+                                              bgcolor=x >= down and x <= up ? vdown_color : down_color))
+
+    // Draw POC line and label
+    var line poc_line = na
+    line.delete(poc_line)
+    poc_line := line.new(bar_index - bbars + 1, poc_level, bar_index - bbars + 2, poc_level, extend=extend.right, color=poc_color, width=poc_width)
+    
+    if show_poc
+        var label poc_label = na
+        label.delete(poc_label)
+        poc_label := label.new(bar_index + 15, poc_level, 
+                               text = "POC: " + str.tostring(math.round_to_mintick(poc_level)),
+                               style = close >= poc_level ? label.style_label_up : label.style_label_down)
+
+// Signal Generation Logic
+var bool long_signal = false
+var bool short_signal = false
+var bool exit_long_signal = false
+var bool exit_short_signal = false
+
+// Check if we're on the right timeframe
+current_timeframe = get_timeframe()
+is_valid_timeframe = current_timeframe == "15m" or current_timeframe == "5m"
+
+// POC and Value Area levels
+poc_line_level = poc_level
+va_upper = va_high
+va_lower = va_low
+
+// Price action signals
+price_above_poc = close > poc_line_level
+price_below_poc = close < poc_line_level
+price_above_va = close > va_upper
+price_below_va = close < va_lower
+price_in_va = close >= va_lower and close <= va_upper
+
+// Volume confirmation
+volume_above_avg = volume > ta.sma(volume, 20)
+strong_volume = volume > ta.sma(volume, 50) * 1.5
+
+// Trend confirmation
+ema_20 = ta.ema(close, 20)
+ema_50 = ta.ema(close, 50)
+uptrend = ema_20 > ema_50 and close > ema_20
+downtrend = ema_20 < ema_50 and close < ema_20
+
+// RSI for overbought/oversold
+rsi = ta.rsi(close, 14)
+not_overbought = rsi < 70
+not_oversold = rsi > 30
+
+// Signal Generation
+if is_valid_timeframe and vp_calculated and barstate.isconfirmed
+    
+    // Long Entry Signals
+    long_va_breakout = va_breakout and price_above_va and not price_above_va[1] and uptrend and volume_above_avg
+    long_poc_rejection = poc_rejection and price_below_poc and close[1] < close and close > open and strong_volume and not_overbought
+    long_poc_hold = price_above_poc and close > open and volume_above_avg and uptrend
+    
+    long_signal := long_va_breakout or long_poc_rejection or long_poc_hold
+    
+    // Short Entry Signals
+    short_va_breakout = va_breakout and price_below_va and not price_below_va[1] and downtrend and volume_above_avg
+    short_poc_rejection = poc_rejection and price_above_poc and close[1] > close and close < open and strong_volume and not_oversold
+    short_poc_hold = price_below_poc and close < open and volume_above_avg and downtrend
+    
+    short_signal := short_va_breakout or short_poc_rejection or short_poc_hold
+    
+    // Exit Signals
+    exit_long_signal := (price_below_poc and close < open) or (price_below_va and downtrend) or (rsi > 80)
+    exit_short_signal := (price_above_poc and close > open) or (price_above_va and uptrend) or (rsi < 20)
+
+// Strategy Execution
+if long_signal and strategy.position_size == 0
+    strategy.entry("Long", strategy.long, comment="VP Long Entry")
+    
+if short_signal and strategy.position_size == 0
+    strategy.entry("Short", strategy.short, comment="VP Short Entry")
+    
+if exit_long_signal and strategy.position_size > 0
+    strategy.close("Long", comment="VP Long Exit")
+    
+if exit_short_signal and strategy.position_size < 0
+    strategy.close("Short", comment="VP Short Exit")
+
+// Visual Signals
+plotshape(long_signal, style=shape.triangleup, location=location.belowbar, color=color.green, size=size.small, title="Long Signal")
+plotshape(short_signal, style=shape.triangledown, location=location.abovebar, color=color.red, size=size.small, title="Short Signal")
+plotshape(exit_long_signal, style=shape.xcross, location=location.abovebar, color=color.orange, size=size.small, title="Exit Long")
+plotshape(exit_short_signal, style=shape.xcross, location=location.belowbar, color=color.orange, size=size.small, title="Exit Short")
+
+// Alerts
+alertcondition(long_signal, title="Long Entry Signal", message="Volume Profile Long Entry Signal on {{ticker}} {{interval}}")
+alertcondition(short_signal, title="Short Entry Signal", message="Volume Profile Short Entry Signal on {{ticker}} {{interval}}")
+alertcondition(exit_long_signal, title="Exit Long Signal", message="Volume Profile Exit Long Signal on {{ticker}} {{interval}}")
+alertcondition(exit_short_signal, title="Exit Short Signal", message="Volume Profile Exit Short Signal on {{ticker}} {{interval}}")
+
+// Information Table
+if barstate.islast and is_valid_timeframe
+    var table info_table = table.new(position.top_right, 2, 6, bgcolor=color.white, border_width=1)
+    table.cell(info_table, 0, 0, "Timeframe", text_color=color.black, text_size=size.small)
+    table.cell(info_table, 1, 0, current_timeframe, text_color=color.black, text_size=size.small)
+    table.cell(info_table, 0, 1, "POC Level", text_color=color.black, text_size=size.small)
+    table.cell(info_table, 1, 1, str.tostring(math.round_to_mintick(poc_line_level)), text_color=color.black, text_size=size.small)
+    table.cell(info_table, 0, 2, "VA Upper", text_color=color.black, text_size=size.small)
+    table.cell(info_table, 1, 2, str.tostring(math.round_to_mintick(va_upper)), text_color=color.black, text_size=size.small)
+    table.cell(info_table, 0, 3, "VA Lower", text_color=color.black, text_size=size.small)
+    table.cell(info_table, 1, 3, str.tostring(math.round_to_mintick(va_lower)), text_color=color.black, text_size=size.small)
+    table.cell(info_table, 0, 4, "POC Strength", text_color=color.black, text_size=size.small)
+    table.cell(info_table, 1, 4, str.tostring(math.round(poc_strength_value * 100, 1)) + "%", text_color=color.black, text_size=size.small)
+    table.cell(info_table, 0, 5, "Position", text_color=color.black, text_size=size.small)
+    table.cell(info_table, 1, 5, strategy.position_size > 0 ? "LONG" : strategy.position_size < 0 ? "SHORT" : "FLAT", 
+               text_color=strategy.position_size > 0 ? color.green : strategy.position_size < 0 ? color.red : color.gray, text_size=size.small)
